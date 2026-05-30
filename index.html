@@ -1,0 +1,1188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Alice's Wonderland Run</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  html,body{margin:0;padding:0;background:#0b1d10;overflow:hidden;font-family:Georgia,serif;color:#fff;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;}
+  canvas{background:linear-gradient(#9fd9ff 0%, #d8f0ff 55%, #6fbf73 55%, #2d7a3a 100%);
+         box-shadow:0 0 40px #000a inset; image-rendering:auto;}
+  #hud{position:fixed;top:10px;left:10px;font-size:14px;text-shadow:0 1px 2px #000;}
+  #hud b{color:#ffd84a}
+  #title{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;
+         background:radial-gradient(#3a1c4dee,#0b1d10ee);text-align:center;padding:20px;z-index:5}
+  #title h1{font-size:48px;margin:0 0 8px;color:#ffd0e6;text-shadow:0 0 18px #ff5da2,0 2px 0 #4a1030}
+  #title p{max-width:520px;line-height:1.5;color:#f5e8ff}
+  #title button{margin-top:14px;padding:12px 24px;font-size:18px;background:#ff3b7e;color:#fff;border:none;border-radius:8px;cursor:pointer;box-shadow:0 4px 0 #8a0a3a}
+  #title button:hover{background:#ff5d97}
+  .key{display:inline-block;border:1px solid #fff6;border-radius:4px;padding:1px 6px;margin:0 2px;background:#fff1;font-family:monospace}
+  #overlay{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;
+         background:#000a;z-index:6;text-align:center}
+  #overlay h2{font-size:42px;margin:0 0 10px}
+  #overlay button{margin-top:14px;padding:10px 22px;font-size:16px;background:#ffd84a;color:#3a1c00;border:none;border-radius:6px;cursor:pointer;font-weight:bold}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="960" height="540"></canvas></div>
+<div id="hud">
+  Score <b id="score">0</b> &nbsp; | &nbsp; Hearts <b id="hp">3</b> &nbsp; | &nbsp; Size <b id="size">small</b> &nbsp; | &nbsp; Ammo <b id="ammo">0</b>
+</div>
+<div id="title">
+  <h1>🌹 Alice's Wonderland Run 🌹</h1>
+  <p>
+    Run through the whimsical green pastures of Wonderland.<br>
+    <span class="key">Space</span> or <span class="key">Click</span> to jump (double-tap for double-jump).<br>
+    <span class="key">X</span> to throw a tea-cup projectile (if you have ammo).<br>
+    Drink 🧪 <i>"Drink Me"</i> potions to grow big — bigger Alice tanks one hit.<br>
+    Collect 🍰 <i>"Eat Me"</i> cakes for ammo. Watch out for Cheshire cats, card soldiers and the Caterpillar.<br>
+    Survive to face <b>The Queen of Hearts</b> — then use <span class="key">↑ ↓ ← →</span> to dodge her flaming hearts and <span class="key">X</span> to attack.
+  </p>
+  <button id="startBtn">Down the Rabbit Hole →</button>
+</div>
+<div id="overlay">
+  <h2 id="overTitle">Off with your head!</h2>
+  <div id="overMsg"></div>
+  <button id="againBtn">Try Again</button>
+</div>
+
+<script>
+(() => {
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d');
+const W = cvs.width, H = cvs.height;
+const GROUND_Y = H * 0.78;     // visual horizon line of the lawn (where runner stands at "near" plane)
+const HORIZON_Y = H * 0.55;    // perspective vanishing horizon
+const UPPER_Y = GROUND_Y - 130; // upper platform Y (where Alice stands when on platform)
+const $ = id => document.getElementById(id);
+
+// ---------- Game state ----------
+let state = 'title';   // title | run | boss | dead | win
+let tick = 0;
+let score = 0;
+let speed = 3.5;
+let spawnTimer = 0;
+let bossTimer = 0;
+let runDistanceToBoss = 60 * 75;   // ~75s to boss at 60fps
+const PLATFORM_Y = 0;  // set after GROUND_Y is defined
+
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') { e.preventDefault(); tryJump(); }
+  if (e.code === 'KeyX')  { tryShoot(); }
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+cvs.addEventListener('mousedown', () => { tryJump(); });
+
+// ---------- Alice ----------
+const alice = {
+  x: 180, y: GROUND_Y, vy: 0,
+  w: 36, h: 56,
+  onGround: true, jumps: 0,
+  onPlatform: false,
+  size: 1,             // 1 small, 2 big
+  hp: 3,
+  invuln: 0,
+  ammo: 0,
+  // boss-mode 2D free move
+  bx: W*0.25, by: H*0.7
+};
+
+function tryJump(){
+  if (state === 'title'){ startGame(); return; }
+  if (state === 'dead' || state === 'win'){ return; }
+  if (state === 'run'){
+    if (alice.jumps < 2){
+      alice.vy = -15 - (alice.size===2 ? 1 : 0);
+      alice.onGround = false;
+      alice.onPlatform = false;
+      alice.jumps++;
+      puff(alice.x, alice.y);
+    }
+  }
+}
+function tryShoot(){
+  if (state !== 'run' && state !== 'boss') return;
+  if (alice.ammo <= 0) return;
+  alice.ammo--;
+  const px = state==='boss' ? alice.bx + 24 : alice.x + 24;
+  const py = state==='boss' ? alice.by - 10 : alice.y - alice.h*alice.size*0.5;
+  projectiles.push({x:px, y:py, vx: 10, vy: 0, r: 8, life: 120, friendly:true});
+  updateHud();
+}
+
+// ---------- Entities ----------
+let obstacles = [];   // {kind, x, y, w, h, vy?, z?}
+let pickups = [];     // {kind:'potion'|'cake', x, y, w, h}
+let platforms = [];   // {x, y, w, h}  upper-level mushroom platforms
+let projectiles = []; // {x,y,vx,vy,r,life,friendly}
+let particles = [];   // visual
+let clouds = [];
+let flowers = [];     // background lawn flowers (parallax)
+let mushrooms = [];
+let trees = [];
+
+// ---------- Background scenery (parallax / faux-3D) ----------
+function initScenery(){
+  clouds = [];
+  for (let i=0;i<6;i++) clouds.push({x:Math.random()*W, y:40+Math.random()*120, s:0.3+Math.random()*0.6, sz:30+Math.random()*40});
+  flowers = [];
+  for (let i=0;i<40;i++) addFlower(Math.random()*W);
+  mushrooms = [];
+  for (let i=0;i<6;i++) addMushroom(Math.random()*W);
+  trees = [];
+  for (let i=0;i<5;i++) addTree(Math.random()*W);
+}
+function addFlower(x){
+  // z 0..1; 0 = near (bottom), 1 = far (horizon)
+  const z = Math.random();
+  flowers.push({x, z, color: ['#ff5da2','#fff066','#a76bff','#ff8a4c'][Math.floor(Math.random()*4)]});
+}
+function addMushroom(x){
+  const z = 0.2 + Math.random()*0.6;
+  mushrooms.push({x, z, cap: ['#e44','#d33','#c92','#7b3'][Math.floor(Math.random()*4)]});
+}
+function addTree(x){
+  const z = 0.4 + Math.random()*0.5;
+  trees.push({x, z});
+}
+
+// project a "ground" point at depth z (0 near .. 1 far) and world-x into screen
+function groundProject(worldX, z){
+  // y interpolates from GROUND_Y (z=0) to HORIZON_Y (z=1)
+  const y = GROUND_Y + (HORIZON_Y - GROUND_Y) * z;
+  // x converges toward W/2 as z->1
+  const sx = W/2 + (worldX - W/2) * (1 - z*0.85);
+  const scale = 1 - z*0.85;
+  return {x: sx, y, scale};
+}
+
+// ---------- Start / reset ----------
+function startGame(){
+  $('title').style.display = 'none';
+  $('overlay').style.display = 'none';
+  state = 'run';
+  tick = 0; score = 0; speed = 3.5;
+  spawnTimer = 0; bossTimer = 0;
+  obstacles = []; pickups = []; platforms = []; projectiles = []; particles = [];
+  alice.x = 180; alice.y = GROUND_Y; alice.vy = 0;
+  alice.onGround = true; alice.jumps = 0; alice.onPlatform = false;
+  alice.size = 1; alice.hp = 5; alice.invuln = 60; alice.ammo = 3;
+  initScenery();
+  updateHud();
+}
+$('startBtn').onclick = startGame;
+$('againBtn').onclick = startGame;
+
+function updateHud(){
+  $('score').textContent = Math.floor(score);
+  $('hp').textContent = '♥'.repeat(alice.hp) || '0';
+  $('size').textContent = alice.size===2 ? 'BIG' : 'small';
+  $('ammo').textContent = alice.ammo;
+}
+
+function gameOver(msg){
+  state = 'dead';
+  $('overTitle').textContent = '“Off with your head!”';
+  $('overMsg').innerHTML = (msg||'') + `<br>Final score: <b>${Math.floor(score)}</b>`;
+  $('overlay').style.display = 'flex';
+}
+function gameWin(){
+  state = 'win';
+  $('overTitle').textContent = '👑 Curiouser and curiouser — you won! 👑';
+  $('overMsg').innerHTML = `You defeated the Queen of Hearts.<br>Final score: <b>${Math.floor(score)}</b>`;
+  $('overlay').style.display = 'flex';
+}
+
+// ---------- Spawning (run mode) ----------
+function spawnObstacle(xPos){
+  const r = Math.random();
+  if (r < 0.35){
+    obstacles.push({kind:'card', x:xPos, y:GROUND_Y, w:28, h:60, hp:1});
+  } else if (r < 0.6){
+    obstacles.push({kind:'cheshire', x:xPos, y:GROUND_Y - 90 - Math.random()*40, w:46, h:32, hp:1, bob:Math.random()*6.28});
+  } else if (r < 0.78){
+    obstacles.push({kind:'log', x:xPos, y:GROUND_Y, w:50, h:30, hp:99});
+  } else if (r < 0.92){
+    obstacles.push({kind:'caterpillar', x:xPos, y:GROUND_Y, w:90, h:40, hp:2});
+  } else {
+    obstacles.push({kind:'teapot', x:xPos, y:GROUND_Y, w:34, h:32, hp:1});
+  }
+}
+function spawnPickup(xPos, yOverride){
+  const kind = Math.random() < 0.4 ? 'potion' : 'cake';
+  const y = yOverride !== undefined ? yOverride : (GROUND_Y - 70 - Math.random()*60);
+  pickups.push({kind, x: xPos, y, w:26, h:32});
+}
+function spawnPlatform(xPos){
+  // mushroom platform Alice can jump onto
+  const w = 110 + Math.random()*70;
+  platforms.push({x:xPos, y: GROUND_Y - 110 - Math.random()*30, w, h:18});
+}
+
+// Spawns a "wave": either obstacle OR pickup OR platform, with safe spacing
+function spawnWave(){
+  const baseX = W + 40;
+  const r = Math.random();
+  if (r < 0.55){
+    // obstacle, sometimes pair with a far-away pickup
+    spawnObstacle(baseX);
+    if (Math.random() < 0.4){
+      // pickup placed AFTER the obstacle, in the air, well-separated
+      spawnPickup(baseX + 180 + Math.random()*60, GROUND_Y - 80 - Math.random()*50);
+    }
+  } else if (r < 0.85){
+    // standalone pickup (safe, no enemy near)
+    spawnPickup(baseX);
+  } else {
+    // platform with a pickup on top
+    spawnPlatform(baseX);
+    const pl = platforms[platforms.length-1];
+    spawnPickup(pl.x + pl.w/2 - 13, pl.y - 38);
+  }
+}
+
+// ---------- Update ----------
+function update(){
+  tick++;
+
+  if (state === 'run'){
+    score += 0.17;
+    speed = 3.5 + Math.min(2.7, tick/2000);
+    // spawn
+    spawnTimer--;
+    if (spawnTimer <= 0){
+      spawnWave();
+      spawnTimer = 110 + Math.random()*60 - Math.min(25, tick/400);
+    }
+    // physics
+    alice.vy += 0.7;
+    alice.y += alice.vy;
+    // platform landing check (one-way: can land on top when falling)
+    let landed = false;
+    if (alice.vy >= 0){
+      for (const pl of platforms){
+        const onTopX = alice.x > pl.x - 6 && alice.x < pl.x + pl.w + 6;
+        const wasAbove = (alice.y - alice.vy) <= pl.y + 2;
+        if (onTopX && wasAbove && alice.y >= pl.y && alice.y <= pl.y + 30){
+          alice.y = pl.y; alice.vy = 0; alice.onGround = true; alice.jumps = 0;
+          alice.onPlatform = true; landed = true; break;
+        }
+      }
+    }
+    if (!landed){
+      // walk off platform?
+      if (alice.onPlatform){
+        let stillOn = false;
+        for (const pl of platforms){
+          if (alice.x > pl.x - 6 && alice.x < pl.x + pl.w + 6 && Math.abs(alice.y - pl.y) < 2){ stillOn = true; break; }
+        }
+        if (!stillOn){ alice.onPlatform = false; alice.onGround = false; }
+      }
+      if (!alice.onPlatform && alice.y >= GROUND_Y){
+        alice.y = GROUND_Y; alice.vy = 0; alice.onGround = true; alice.jumps = 0;
+      }
+    }
+    if (alice.invuln > 0) alice.invuln--;
+
+    // move scenery
+    for (const c of clouds){ c.x -= c.s; if (c.x < -60) {c.x = W+60; c.y = 40+Math.random()*120;} }
+    for (const f of flowers){
+      const v = speed * (1 - f.z*0.7) * 0.4;
+      f.x -= v;
+      if (f.x < -20) f.x = W + 20;
+    }
+    for (const m of mushrooms){
+      m.x -= speed * (1 - m.z*0.7) * 0.5;
+      if (m.x < -40) m.x = W + 40;
+    }
+    for (const t of trees){
+      t.x -= speed * (1 - t.z*0.7) * 0.6;
+      if (t.x < -60) t.x = W + 60;
+    }
+
+    // obstacles
+    for (const o of obstacles){
+      o.x -= speed;
+      if (o.kind === 'cheshire'){ o.bob += 0.08; o.y += Math.sin(o.bob)*0.6; }
+    }
+    obstacles = obstacles.filter(o => o.x > -80 && o.hp > 0);
+
+    for (const p of pickups){ p.x -= speed; }
+    pickups = pickups.filter(p => p.x > -40 && !p._taken);
+
+    // platforms move with world; if Alice is on it, drag her along
+    for (const pl of platforms){
+      pl.x -= speed;
+      if (alice.onPlatform && alice.x > pl.x - 6 && alice.x < pl.x + pl.w + 6 && Math.abs(alice.y - pl.y) < 2){
+        // Alice rides; nothing to do since alice.x is fixed in screen space
+      }
+    }
+    platforms = platforms.filter(pl => pl.x + pl.w > -20);
+
+    // projectiles
+    for (const p of projectiles){ p.x += p.vx; p.y += p.vy; p.life--; }
+    projectiles = projectiles.filter(p => p.life > 0 && p.x < W+40 && p.x > -40);
+
+    // collisions: alice vs obstacles
+    const ab = aliceBounds();
+    for (const o of obstacles){
+      if (rectsHit(ab, o)){
+        if (alice.invuln <= 0) damageAlice();
+      }
+    }
+    for (const p of pickups){
+      if (rectsHit(ab, p)){
+        p._taken = true;
+        if (p.kind === 'potion'){ alice.size = 2; setTimeout(()=>{ if(alice.size===2) alice.size=1; updateHud(); }, 10000); }
+        else { alice.ammo = Math.min(9, alice.ammo + 2); }
+        burst(p.x, p.y, p.kind==='potion'?'#7bf':'#ffd84a');
+        updateHud();
+      }
+    }
+    // projectile vs obstacle
+    for (const pr of projectiles){
+      if (!pr.friendly) continue;
+      for (const o of obstacles){
+        if (Math.abs(pr.x - (o.x + o.w/2)) < o.w/2+pr.r && Math.abs(pr.y - (o.y - o.h/2)) < o.h/2+pr.r){
+          if (o.kind !== 'log'){
+            o.hp--; pr.life = 0; burst(pr.x, pr.y, '#fff');
+            if (o.hp <= 0){ score += 25; burst(o.x+o.w/2, o.y-o.h/2, '#ff5da2'); }
+          }
+        }
+      }
+    }
+
+    // particles
+    updateParticles();
+
+    // boss trigger
+    if (score >= 400 || tick > runDistanceToBoss){
+      enterBoss();
+    }
+    updateHud();
+  }
+
+  else if (state === 'boss'){
+    updateBoss();
+    updateParticles();
+  }
+}
+
+function aliceBounds(){
+  const s = alice.size;
+  return { x: alice.x - alice.w*s*0.4, y: alice.y - alice.h*s, w: alice.w*s*0.8, h: alice.h*s };
+}
+function rectsHit(a, o){
+  // o is anchored at bottom-center (x is left, y is bottom)
+  const ox = o.x, oy = o.y - o.h;
+  return !(a.x+a.w < ox || a.x > ox+o.w || a.y+a.h < oy || a.y > oy+o.h);
+}
+function damageAlice(){
+  if (alice.size === 2){ alice.size = 1; alice.invuln = 60; burst(alice.x, alice.y-30, '#7bf'); updateHud(); return; }
+  alice.hp--;
+  alice.invuln = 90;
+  burst(alice.x, alice.y-30, '#f55');
+  updateHud();
+  if (alice.hp <= 0) gameOver('A card soldier bested you on the lawn.');
+}
+
+// ---------- Particles ----------
+function burst(x,y,color){
+  for (let i=0;i<14;i++){
+    particles.push({x,y,vx:(Math.random()-0.5)*6,vy:(Math.random()-0.5)*6-1,life:30,color});
+  }
+}
+function puff(x,y){
+  for (let i=0;i<6;i++) particles.push({x:x,y:y-2,vx:(Math.random()-0.5)*2,vy:Math.random()*1.5,life:20,color:'#fff8'});
+}
+function updateParticles(){
+  for (const p of particles){ p.x += p.vx; p.y += p.vy; p.vy += 0.2; p.life--; }
+  particles = particles.filter(p => p.life > 0);
+}
+
+// ---------- BOSS ----------
+const boss = {
+  x: W*0.78, y: H*0.5, w: 110, h: 150, hp: 30,
+  phaseT: 0, fireT: 0, dir: 1
+};
+function enterBoss(){
+  state = 'boss';
+  obstacles = []; pickups = []; projectiles = [];
+  boss.hp = 24; boss.x = W*0.78; boss.y = H*0.5; boss.phaseT = 0; boss.fireT = 0;
+  alice.bx = W*0.25; alice.by = H*0.7;
+  alice.invuln = 60;
+  // make sure player has some ammo to fight
+  alice.ammo = Math.max(alice.ammo, 9);
+  updateHud();
+}
+function updateBoss(){
+  // player free move
+  const sp = 6;
+  if (keys['ArrowLeft'])  alice.bx -= sp;
+  if (keys['ArrowRight']) alice.bx += sp;
+  if (keys['ArrowUp'])    alice.by -= sp;
+  if (keys['ArrowDown'])  alice.by += sp;
+  alice.bx = Math.max(30, Math.min(W*0.55, alice.bx));
+  alice.by = Math.max(H*0.25, Math.min(H*0.92, alice.by));
+  if (alice.invuln > 0) alice.invuln--;
+
+  // boss motion (sweeps up/down)
+  boss.phaseT += 0.015;
+  boss.y = H*0.5 + Math.sin(boss.phaseT)*100;
+  // fire flaming hearts
+  boss.fireT--;
+  if (boss.fireT <= 0){
+    boss.fireT = Math.max(45, 80 - Math.floor((24-boss.hp)*0.8));
+    const targetA = Math.atan2(alice.by - boss.y, alice.bx - boss.x);
+    // single aimed shot (easier)
+    projectiles.push({x:boss.x-30, y:boss.y, vx:Math.cos(targetA)*2.6, vy:Math.sin(targetA)*2.6, r:14, life:400, friendly:false, heart:true});
+    // occasional gentle ring (only when boss is hurt)
+    if (boss.hp < 12 && Math.random() < 0.15){
+      for (let i=0;i<6;i++){
+        const a = i/6*Math.PI*2;
+        projectiles.push({x:boss.x, y:boss.y, vx:Math.cos(a)*2.2, vy:Math.sin(a)*2.2, r:12, life:300, friendly:false, heart:true});
+      }
+    }
+  }
+
+  // projectiles move
+  for (const p of projectiles){ p.x += p.vx; p.y += p.vy; p.life--; }
+  projectiles = projectiles.filter(p => p.life > 0 && p.x > -40 && p.x < W+40 && p.y > -40 && p.y < H+40);
+
+  // collisions
+  for (const p of projectiles){
+    if (p.friendly){
+      // hit boss
+      if (Math.abs(p.x - boss.x) < boss.w*0.45 && Math.abs(p.y - boss.y) < boss.h*0.45){
+        boss.hp--; p.life = 0; burst(p.x,p.y,'#ffd84a');
+        if (boss.hp <= 0){ gameWin(); return; }
+      }
+    } else {
+      // hit alice
+      if (alice.invuln <= 0 && Math.hypot(p.x - alice.bx, p.y - alice.by) < 18){
+        p.life = 0;
+        damageBossHit();
+      }
+    }
+  }
+
+  // give a steady trickle of ammo so player can always shoot
+  if (tick % 45 === 0) { alice.ammo = Math.min(12, alice.ammo+1); updateHud(); }
+}
+function damageBossHit(){
+  if (alice.size === 2){ alice.size = 1; alice.invuln = 50; burst(alice.bx, alice.by, '#7bf'); updateHud(); return; }
+  alice.hp--; alice.invuln = 80; burst(alice.bx, alice.by, '#f55'); updateHud();
+  if (alice.hp <= 0) gameOver('The Queen\'s flaming hearts found their mark.');
+}
+
+// ---------- Drawing ----------
+function draw(){
+  // sky + lawn already drawn via CSS canvas background gradient — but we redraw to animate
+  // Sky
+  const skyGrad = ctx.createLinearGradient(0,0,0,GROUND_Y);
+  skyGrad.addColorStop(0,'#9fd9ff');
+  skyGrad.addColorStop(1,'#e9f7ff');
+  ctx.fillStyle = skyGrad; ctx.fillRect(0,0,W,GROUND_Y);
+
+  // faux-3D lawn with horizon
+  drawLawn();
+
+  // background scenery (far -> near for correct overlap)
+  if (state !== 'boss'){
+    drawClouds();
+    drawTreesFar();
+    drawMushrooms();
+    drawFlowers();
+  }
+
+  if (state === 'run'){
+    drawPlatforms();
+    drawObstacles();
+    drawPickups();
+    drawProjectiles();
+    drawAliceRunner();
+  }
+  else if (state === 'boss'){
+    drawBossRoom();
+    drawBoss();
+    drawProjectiles();
+    drawAliceBoss();
+  }
+
+  drawParticles();
+}
+
+function drawLawn(){
+  // Base lawn
+  const lawnGrad = ctx.createLinearGradient(0,GROUND_Y - 40,0,H);
+  lawnGrad.addColorStop(0,'#7ed47a');
+  lawnGrad.addColorStop(0.5,'#4ea84e');
+  lawnGrad.addColorStop(1,'#1d5e2a');
+  ctx.fillStyle = lawnGrad; ctx.fillRect(0,HORIZON_Y,W,H-HORIZON_Y);
+
+  // faux 3D: perspective grid lines (checkerboard receding)
+  ctx.save();
+  ctx.strokeStyle = '#2d6e34';
+  ctx.lineWidth = 1.2;
+  // horizontal bands
+  const bandOffset = (tick * speed) % 60;
+  for (let i=0;i<14;i++){
+    const z = i/14;
+    const y = HORIZON_Y + (GROUND_Y - HORIZON_Y) * Math.pow(z,1.5) + (GROUND_Y-HORIZON_Y);
+    // wrap into lower lawn region
+  }
+  // Use moving stripes for ground motion feel:
+  for (let i=0;i<22;i++){
+    const t = (i*40 - bandOffset) / 800;
+    const zRaw = i/22;
+    const yTop = HORIZON_Y + (H - HORIZON_Y) * Math.pow(zRaw, 2.3);
+    const yBot = HORIZON_Y + (H - HORIZON_Y) * Math.pow((i+1)/22, 2.3);
+    if (i%2===0){
+      ctx.fillStyle = 'rgba(255,255,255,0.04)';
+      ctx.fillRect(0,yTop,W,yBot-yTop);
+    }
+  }
+  // converging diagonals
+  for (let i=-10;i<=10;i++){
+    const startX = W/2 + i*40;
+    ctx.beginPath();
+    ctx.moveTo(W/2, HORIZON_Y);
+    ctx.lineTo(startX*2 - W/2, H);
+    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // horizon hills
+  ctx.fillStyle = '#3e8a4a';
+  ctx.beginPath();
+  ctx.moveTo(0,HORIZON_Y);
+  for (let x=0;x<=W;x+=20){
+    const y = HORIZON_Y - 10 - Math.sin((x+tick*0.6)*0.012)*8 - Math.sin((x+tick*0.3)*0.04)*4;
+    ctx.lineTo(x,y);
+  }
+  ctx.lineTo(W,HORIZON_Y); ctx.closePath(); ctx.fill();
+  // distant trees silhouettes
+  ctx.fillStyle = '#2d6e3a';
+  for (let i=0;i<14;i++){
+    const x = ((i*97 - tick*0.4) % W + W) % W;
+    const y = HORIZON_Y - 4;
+    ctx.beginPath();
+    ctx.arc(x, y-8, 12, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillRect(x-1, y-8, 2, 10);
+  }
+}
+
+function drawClouds(){
+  for (const c of clouds){
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, c.sz*0.5, 0, Math.PI*2);
+    ctx.arc(c.x+c.sz*0.4, c.y+4, c.sz*0.4, 0, Math.PI*2);
+    ctx.arc(c.x-c.sz*0.4, c.y+4, c.sz*0.4, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+function drawTreesFar(){
+  for (const t of trees){
+    const p = groundProject(t.x, t.z);
+    const s = p.scale * 1.4;
+    // trunk
+    ctx.fillStyle = '#5b3a1e';
+    ctx.fillRect(p.x - 4*s, p.y - 50*s, 8*s, 50*s);
+    // leaves (whimsical lollipop tree)
+    ctx.fillStyle = '#3e8a4a';
+    ctx.beginPath(); ctx.arc(p.x, p.y - 60*s, 28*s, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#5fb86a';
+    ctx.beginPath(); ctx.arc(p.x - 10*s, p.y - 66*s, 14*s, 0, Math.PI*2); ctx.fill();
+    // pink blossoms
+    ctx.fillStyle = '#ffb6d6';
+    for (let i=0;i<5;i++){
+      ctx.beginPath();
+      ctx.arc(p.x + Math.cos(i+t.x)*20*s, p.y - 60*s + Math.sin(i*1.3)*18*s, 4*s, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+}
+function drawMushrooms(){
+  for (const m of mushrooms){
+    const p = groundProject(m.x, m.z);
+    const s = p.scale * 1.3;
+    // stem
+    ctx.fillStyle = '#fff3d6';
+    ctx.fillRect(p.x - 6*s, p.y - 20*s, 12*s, 20*s);
+    // cap
+    ctx.fillStyle = m.cap;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y - 20*s, 18*s, 12*s, 0, Math.PI, 0);
+    ctx.fill();
+    // spots
+    ctx.fillStyle = '#fff';
+    for (let i=-1;i<=1;i++){
+      ctx.beginPath(); ctx.arc(p.x + i*6*s, p.y - 22*s, 2*s, 0, Math.PI*2); ctx.fill();
+    }
+  }
+}
+function drawFlowers(){
+  for (const f of flowers){
+    const p = groundProject(f.x, f.z);
+    const s = Math.max(0.2, p.scale);
+    ctx.fillStyle = f.color;
+    for (let i=0;i<5;i++){
+      const a = i/5*Math.PI*2;
+      ctx.beginPath();
+      ctx.arc(p.x + Math.cos(a)*3*s, p.y + Math.sin(a)*2*s - 4*s, 2.5*s, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#ffd84a';
+    ctx.beginPath(); ctx.arc(p.x, p.y - 4*s, 1.6*s, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+// ---------- Obstacles ----------
+function drawPlatforms(){
+  for (const pl of platforms){
+    // big mushroom platform: red cap with white spots, cream stem
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath(); ctx.ellipse(pl.x + pl.w/2, GROUND_Y + 2, pl.w*0.4, 6, 0, 0, Math.PI*2); ctx.fill();
+    // stem
+    ctx.fillStyle = '#fff3d6';
+    const stemW = pl.w * 0.35;
+    ctx.fillRect(pl.x + pl.w/2 - stemW/2, pl.y + 8, stemW, GROUND_Y - (pl.y + 8));
+    // cap top (the platform surface)
+    ctx.fillStyle = '#e23c3c';
+    ctx.beginPath();
+    ctx.ellipse(pl.x + pl.w/2, pl.y + 8, pl.w/2, 18, 0, Math.PI, 0);
+    ctx.fill();
+    // cap base ridge
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(pl.x, pl.y + 6, pl.w, 6);
+    // spots
+    ctx.fillStyle = '#fff';
+    for (let i=0;i<4;i++){
+      const sx = pl.x + 18 + i*(pl.w-30)/3;
+      ctx.beginPath(); ctx.arc(sx, pl.y - 2, 4, 0, Math.PI*2); ctx.fill();
+    }
+    // tiny "jump" hint arrows fading in/out
+    const fade = (Math.sin(tick*0.08) + 1) / 2;
+    ctx.fillStyle = `rgba(255,255,255,${0.3 + fade*0.4})`;
+    ctx.font = 'bold 14px Georgia';
+    ctx.textAlign = 'center';
+    ctx.fillText('↑', pl.x + pl.w/2, pl.y - 14);
+    ctx.textAlign = 'start';
+  }
+}
+
+function drawObstacles(){
+  for (const o of obstacles){
+    const bx = o.x, by = o.y;
+    // ground shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath(); ctx.ellipse(bx + o.w/2, by + 2, o.w*0.55, 5, 0, 0, Math.PI*2); ctx.fill();
+
+    if (o.kind === 'card'){
+      // Card soldier
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(bx, by - o.h, o.w, o.h);
+      ctx.strokeStyle = '#222'; ctx.strokeRect(bx, by - o.h, o.w, o.h);
+      ctx.fillStyle = '#e23'; ctx.font = 'bold 16px Georgia';
+      ctx.fillText('♥', bx + 4, by - o.h + 16);
+      ctx.fillText('♥', bx + o.w - 16, by - 6);
+      // little face
+      ctx.fillStyle = '#222';
+      ctx.fillRect(bx + 10, by - o.h*0.55, 3, 3);
+      ctx.fillRect(bx + o.w - 13, by - o.h*0.55, 3, 3);
+    }
+    else if (o.kind === 'cheshire'){
+      // floating purple cat head with stripes
+      ctx.fillStyle = '#a76bff';
+      ctx.beginPath(); ctx.ellipse(bx + o.w/2, by - o.h/2, o.w/2, o.h/2, 0, 0, Math.PI*2); ctx.fill();
+      // stripes
+      ctx.strokeStyle = '#6b3fb0'; ctx.lineWidth = 3;
+      for (let i=-1;i<=1;i++){
+        ctx.beginPath();
+        ctx.moveTo(bx + 6, by - o.h/2 + i*8);
+        ctx.lineTo(bx + o.w - 6, by - o.h/2 + i*8);
+        ctx.stroke();
+      }
+      // ears
+      ctx.fillStyle = '#a76bff';
+      ctx.beginPath(); ctx.moveTo(bx+8, by-o.h+2); ctx.lineTo(bx+14, by-o.h-8); ctx.lineTo(bx+20, by-o.h+2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(bx+o.w-8, by-o.h+2); ctx.lineTo(bx+o.w-14, by-o.h-8); ctx.lineTo(bx+o.w-20, by-o.h+2); ctx.fill();
+      // grin
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(bx+o.w/2, by-o.h*0.35, 9, 0.1, Math.PI-0.1); ctx.stroke();
+      // eyes
+      ctx.fillStyle = '#ffd84a';
+      ctx.beginPath(); ctx.arc(bx+o.w*0.35, by-o.h*0.6, 3, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(bx+o.w*0.65, by-o.h*0.6, 3, 0, Math.PI*2); ctx.fill();
+    }
+    else if (o.kind === 'log'){
+      ctx.fillStyle = '#7b4b22';
+      roundRect(bx, by - o.h, o.w, o.h, 8, true, false);
+      ctx.fillStyle = '#a86a36';
+      ctx.beginPath(); ctx.arc(bx + 8, by - o.h/2, o.h/2 - 4, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#6e3f1a';
+      ctx.beginPath(); ctx.arc(bx + 8, by - o.h/2, o.h/2 - 8, 0, Math.PI*2); ctx.fill();
+      // toadstool on top
+      ctx.fillStyle = '#fff3d6'; ctx.fillRect(bx + o.w*0.6, by - o.h - 10, 4, 10);
+      ctx.fillStyle = '#e44';
+      ctx.beginPath(); ctx.ellipse(bx + o.w*0.6 + 2, by - o.h - 10, 8, 5, 0, Math.PI, 0); ctx.fill();
+    }
+    else if (o.kind === 'caterpillar'){
+      // long blue caterpillar with smoke
+      const segs = 4;
+      for (let i=0;i<segs;i++){
+        ctx.fillStyle = i===segs-1 ? '#2d8fbd' : '#3aa3d6';
+        ctx.beginPath(); ctx.arc(bx + 12 + i*22, by - 18, 14, 0, Math.PI*2); ctx.fill();
+      }
+      // hookah
+      ctx.fillStyle = '#777';
+      ctx.fillRect(bx + 12 + (segs-1)*22 + 10, by - 30, 4, 12);
+      // smoke puff
+      ctx.fillStyle = 'rgba(220,220,255,0.7)';
+      ctx.beginPath(); ctx.arc(bx + 12 + (segs-1)*22 + 14, by - 40 - Math.sin(tick*0.1)*3, 6, 0, Math.PI*2); ctx.fill();
+      // face
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(bx + 6, by - 22, 3, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#222';
+      ctx.beginPath(); ctx.arc(bx + 7, by - 22, 1.5, 0, Math.PI*2); ctx.fill();
+    }
+    else if (o.kind === 'teapot'){
+      ctx.fillStyle = '#f4d3e8';
+      roundRect(bx + 2, by - o.h + 6, o.w - 4, o.h - 6, 10, true, false);
+      // lid
+      ctx.fillStyle = '#e095c2';
+      ctx.beginPath(); ctx.ellipse(bx + o.w/2, by - o.h + 4, o.w/2-2, 4, 0, 0, Math.PI*2); ctx.fill();
+      ctx.fillRect(bx + o.w/2 - 2, by - o.h - 2, 4, 6);
+      // spout
+      ctx.fillStyle = '#f4d3e8';
+      ctx.beginPath();
+      ctx.moveTo(bx + o.w - 2, by - o.h*0.6);
+      ctx.lineTo(bx + o.w + 8, by - o.h*0.8);
+      ctx.lineTo(bx + o.w + 8, by - o.h*0.55);
+      ctx.closePath(); ctx.fill();
+      // handle
+      ctx.strokeStyle = '#e095c2'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(bx + 4, by - o.h*0.55, 8, -Math.PI/2, Math.PI/2); ctx.stroke();
+    }
+  }
+}
+
+function drawPickups(){
+  for (const p of pickups){
+    const bob = Math.sin(tick*0.1 + p.x*0.01)*3;
+    if (p.kind === 'potion'){
+      // little blue bottle with tag
+      ctx.fillStyle = '#88c8ff';
+      ctx.beginPath();
+      roundRect(p.x, p.y + bob, p.w, p.h, 6, true, false);
+      // neck
+      ctx.fillStyle = '#a8d8ff'; ctx.fillRect(p.x + p.w/2 - 4, p.y - 6 + bob, 8, 8);
+      // cork
+      ctx.fillStyle = '#7a4a22'; ctx.fillRect(p.x + p.w/2 - 5, p.y - 10 + bob, 10, 5);
+      // tag
+      ctx.fillStyle = '#fff'; ctx.fillRect(p.x - 4, p.y + 8 + bob, 14, 8);
+      ctx.fillStyle = '#222'; ctx.font = 'italic 7px Georgia';
+      ctx.fillText('DRINK', p.x - 2, p.y + 14 + bob);
+    } else {
+      // pink frosted cake "EAT ME"
+      ctx.fillStyle = '#fff'; ctx.fillRect(p.x, p.y + 10 + bob, p.w, p.h - 12);
+      ctx.fillStyle = '#ffb6d6';
+      ctx.beginPath(); ctx.ellipse(p.x + p.w/2, p.y + 10 + bob, p.w/2, 6, 0, Math.PI, 0); ctx.fill();
+      ctx.fillStyle = '#222'; ctx.font = 'italic 7px Georgia';
+      ctx.fillText('EAT ME', p.x + 2, p.y + 22 + bob);
+      // cherry
+      ctx.fillStyle = '#e44';
+      ctx.beginPath(); ctx.arc(p.x + p.w/2, p.y + 6 + bob, 3, 0, Math.PI*2); ctx.fill();
+    }
+  }
+}
+
+function drawProjectiles(){
+  for (const p of projectiles){
+    if (p.heart){
+      // flaming heart
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(Math.atan2(p.vy,p.vx));
+      // flame trail
+      const trail = ctx.createRadialGradient(0,0,2,0,0,22);
+      trail.addColorStop(0,'#fff7c2'); trail.addColorStop(0.4,'#ff9d3a'); trail.addColorStop(1,'rgba(255,40,40,0)');
+      ctx.fillStyle = trail;
+      ctx.beginPath(); ctx.arc(-8,0,18,0,Math.PI*2); ctx.fill();
+      // heart shape
+      ctx.fillStyle = '#ff2a4a';
+      heartPath(0,0,14);
+      ctx.fill();
+      ctx.restore();
+    } else {
+      // teacup
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.fill();
+      ctx.strokeStyle = '#ff5da2'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = '#caa28a';
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r-3, 0, Math.PI*2); ctx.fill();
+    }
+  }
+}
+
+function heartPath(cx,cy,size){
+  ctx.beginPath();
+  const s = size/14;
+  ctx.moveTo(cx, cy + 5*s);
+  ctx.bezierCurveTo(cx-12*s, cy-2*s, cx-12*s, cy-12*s, cx, cy-4*s);
+  ctx.bezierCurveTo(cx+12*s, cy-12*s, cx+12*s, cy-2*s, cx, cy+5*s);
+  ctx.closePath();
+}
+
+function drawAliceRunner(){
+  const blink = alice.invuln > 0 && tick%6 < 3;
+  if (blink) return;
+  const s = alice.size;
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(alice.x, GROUND_Y + 2, 22*s, 5, 0,0,Math.PI*2); ctx.fill();
+  drawAlice(alice.x, alice.y, s, tick*0.4, alice.onGround);
+}
+function drawAliceBoss(){
+  const blink = alice.invuln > 0 && tick%6 < 3;
+  if (blink) return;
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(alice.bx, alice.by + 4, 22*alice.size, 5, 0,0,Math.PI*2); ctx.fill();
+  drawAlice(alice.bx, alice.by, alice.size, tick*0.4, true);
+}
+function drawAlice(x, footY, scale, runPhase, onGround){
+  ctx.save();
+  ctx.translate(x, footY);
+  ctx.scale(scale, scale);
+  // legs
+  ctx.fillStyle = '#fff';
+  const legSwing = onGround ? Math.sin(runPhase)*6 : 0;
+  ctx.fillRect(-8, -18, 6, 16 + legSwing*0.2);
+  ctx.fillRect(2,  -18, 6, 16 - legSwing*0.2);
+  ctx.fillStyle = '#222';
+  ctx.fillRect(-9, -4, 8, 4);
+  ctx.fillRect(1, -4, 8, 4);
+  // blue dress
+  ctx.fillStyle = '#5aa8e6';
+  ctx.beginPath();
+  ctx.moveTo(-14, -20);
+  ctx.lineTo(14, -20);
+  ctx.lineTo(18, -36);
+  ctx.lineTo(-18, -36);
+  ctx.closePath(); ctx.fill();
+  // apron
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.moveTo(-8, -20); ctx.lineTo(8, -20); ctx.lineTo(10, -36); ctx.lineTo(-10, -36); ctx.closePath(); ctx.fill();
+  // torso top
+  ctx.fillStyle = '#5aa8e6';
+  ctx.fillRect(-10, -42, 20, 8);
+  // arms
+  ctx.fillStyle = '#fce0c4';
+  const armSwing = onGround ? Math.sin(runPhase)*4 : -6;
+  ctx.fillRect(-14, -40 + armSwing*0.2, 4, 14);
+  ctx.fillRect(10, -40 - armSwing*0.2, 4, 14);
+  // head
+  ctx.fillStyle = '#fce0c4';
+  ctx.beginPath(); ctx.arc(0, -50, 10, 0, Math.PI*2); ctx.fill();
+  // hair top (blonde)
+  ctx.fillStyle = '#ffd784';
+  ctx.beginPath(); ctx.arc(0, -54, 11, Math.PI, 0); ctx.fill();
+  // long hair trailing behind (LEFT side, since she faces right)
+  ctx.beginPath();
+  ctx.moveTo(-11, -54);
+  ctx.lineTo(-13, -36);
+  ctx.lineTo(-6, -38);
+  ctx.lineTo(-4, -54);
+  ctx.closePath(); ctx.fill();
+  // short bangs only on right
+  ctx.fillRect(4, -54, 6, 8);
+  // bow on top-left (back of head)
+  ctx.fillStyle = '#000';
+  ctx.fillRect(-10, -62, 12, 4);
+  ctx.fillRect(-6, -64, 4, 8);
+  // face — eyes/mouth shifted to RIGHT side of head (profile look)
+  ctx.fillStyle = '#222';
+  ctx.fillRect(4, -52, 2, 2);   // single visible eye
+  // little nose bump
+  ctx.fillStyle = '#f4c7a8';
+  ctx.beginPath(); ctx.arc(9, -50, 1.6, 0, Math.PI*2); ctx.fill();
+  // mouth
+  ctx.fillStyle = '#c4607a';
+  ctx.fillRect(5, -47, 3, 1);
+  ctx.restore();
+}
+
+// ---------- Boss room ----------
+function drawBossRoom(){
+  // overdraw a darker, indoor look
+  ctx.fillStyle = 'rgba(60, 10, 30, 0.55)';
+  ctx.fillRect(0,0,W,H);
+  // checkerboard floor with perspective
+  ctx.save();
+  const tiles = 12;
+  for (let row=0; row<tiles; row++){
+    const zNear = row/tiles, zFar = (row+1)/tiles;
+    const yN = HORIZON_Y + (H-HORIZON_Y)*Math.pow(zNear,1.6);
+    const yF = HORIZON_Y + (H-HORIZON_Y)*Math.pow(zFar,1.6);
+    for (let col=-6; col<=6; col++){
+      const xN1 = W/2 + col*(W/12) * (zNear+0.2);
+      const xN2 = W/2 + (col+1)*(W/12) * (zNear+0.2);
+      const xF1 = W/2 + col*(W/12) * (zFar+0.2);
+      const xF2 = W/2 + (col+1)*(W/12) * (zFar+0.2);
+      ctx.fillStyle = (row+col)%2===0 ? '#3a0a1f' : '#7a1f3a';
+      ctx.beginPath();
+      ctx.moveTo(xN1, yN); ctx.lineTo(xN2, yN); ctx.lineTo(xF2, yF); ctx.lineTo(xF1, yF);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+  ctx.restore();
+  // back wall: hanging hearts
+  for (let i=0;i<10;i++){
+    const x = (i+0.5)*W/10;
+    const y = 40 + (i%2)*10;
+    ctx.fillStyle = '#ff2a4a';
+    heartPath(x, y, 14);
+    ctx.fill();
+  }
+  // BOSS HP bar
+  ctx.fillStyle = '#000a';
+  ctx.fillRect(W/2 - 200, 16, 400, 18);
+  ctx.fillStyle = '#ff2a4a';
+  ctx.fillRect(W/2 - 198, 18, 396 * Math.max(0,boss.hp)/24, 14);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 14px Georgia';
+  ctx.textAlign='center'; ctx.fillText('THE QUEEN OF HEARTS', W/2, 30); ctx.textAlign='start';
+}
+function drawBoss(){
+  const bx = boss.x, by = boss.y;
+  const sway = Math.sin(tick*0.04) * 4;
+
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath(); ctx.ellipse(bx, by+90, 80, 14, 0,0,Math.PI*2); ctx.fill();
+
+  // ====== GOWN ======
+  // big bell-shaped skirt (black outline, red panels, gold trim)
+  // outer black gown
+  ctx.fillStyle = '#1a0008';
+  ctx.beginPath();
+  ctx.moveTo(bx - 80, by + 90);
+  ctx.bezierCurveTo(bx - 95, by + 30, bx - 55, by - 10, bx - 38, by - 15);
+  ctx.lineTo(bx + 38, by - 15);
+  ctx.bezierCurveTo(bx + 55, by - 10, bx + 95, by + 30, bx + 80, by + 90);
+  ctx.closePath(); ctx.fill();
+
+  // red front panel
+  const grdGown = ctx.createLinearGradient(bx, by-15, bx, by+90);
+  grdGown.addColorStop(0,'#e8203a');
+  grdGown.addColorStop(1,'#7a0a1a');
+  ctx.fillStyle = grdGown;
+  ctx.beginPath();
+  ctx.moveTo(bx - 56, by + 86);
+  ctx.bezierCurveTo(bx - 60, by + 30, bx - 35, by - 10, bx - 26, by - 15);
+  ctx.lineTo(bx + 26, by - 15);
+  ctx.bezierCurveTo(bx + 35, by - 10, bx + 60, by + 30, bx + 56, by + 86);
+  ctx.closePath(); ctx.fill();
+
+  // gold trim along hem
+  ctx.strokeStyle = '#ffd84a'; ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(bx - 76, by + 88);
+  ctx.bezierCurveTo(bx - 40, by + 95, bx + 40, by + 95, bx + 76, by + 88);
+  ctx.stroke();
+
+  // hearts pattern on red panel
+  ctx.fillStyle = '#1a0008';
+  for (let r=0;r<3;r++){
+    for (let c=-1;c<=1;c++){
+      const hx = bx + c*22;
+      const hy = by + 10 + r*22;
+      heartPath(hx, hy, 10); ctx.fill();
+    }
+  }
+
+  // black corset over waist
+  ctx.fillStyle = '#0a0004';
+  ctx.beginPath();
+  ctx.moveTo(bx - 28, by - 18);
+  ctx.lineTo(bx + 28, by - 18);
+  ctx.lineTo(bx + 24, by + 6);
+  ctx.lineTo(bx - 24, by + 6);
+  ctx.closePath(); ctx.fill();
+  // gold corset laces
+  ctx.strokeStyle = '#ffd84a'; ctx.lineWidth = 1.5;
+  for (let i=0;i<4;i++){
+    ctx.beginPath();
+    ctx.moveTo(bx - 18, by - 14 + i*6);
+    ctx.lineTo(bx + 18, by - 14 + i*6);
+    ctx.stroke();
+  }
+
+  // ====== COLLAR ======
+  // huge white ruffle (Elizabethan)
+  ctx.fillStyle = '#fff';
+  for (let i=0;i<14;i++){
+    const a = -Math.PI + i/14*Math.PI;
+    const r = 46;
+    const cx = bx + Math.cos(a)*r;
+    const cy = by - 18 + Math.sin(a)*r*0.4;
+    ctx.beginPath(); ctx.arc(cx, cy, 9, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.fillStyle = '#f0f0f0';
+  ctx.beginPath();
+  ctx.ellipse(bx, by - 18, 38, 10, 0, 0, Math.PI*2); ctx.fill();
+
+  // ====== HEAD ======
+  const hx = bx + sway*0.3;
+  const hy = by - 50;
+  // neck
+  ctx.fillStyle = '#fce0c4';
+  ctx.fillRect(bx - 6, by - 30, 12, 14);
+  // face (round)
+  ctx.fillStyle = '#fce0c4';
+  ctx.beginPath(); ctx.arc(hx, hy, 26, 0, Math.PI*2); ctx.fill();
+  // jowls / chin shadow
+  ctx.fillStyle = 'rgba(180,100,90,0.25)';
+  ctx.beginPath(); ctx.arc(hx, hy + 12, 22, 0, Math.PI); ctx.fill();
+  // angry brows
+  ctx.fillStyle = '#3a1810';
+  ctx.save();
+  ctx.translate(hx - 12, hy - 8); ctx.rotate(0.3);
+  ctx.fillRect(0, 0, 12, 4); ctx.restore();
+  ctx.save();
+  ctx.translate(hx + 12, hy - 8); ctx.rotate(-0.3);
+  ctx.fillRect(-12, 0, 12, 4); ctx.restore();
+  // eye whites
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(hx - 9, hy - 2, 5, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(hx + 9, hy - 2, 5, 0, Math.PI*2); ctx.fill();
+  // pupils
+  ctx.fillStyle = '#000';
+  ctx.beginPath(); ctx.arc(hx - 9, hy - 2, 2.5, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(hx + 9, hy - 2, 2.5, 0, Math.PI*2); ctx.fill();
+  // blush (red queen!)
+  ctx.fillStyle = 'rgba(220,40,80,0.55)';
+  ctx.beginPath(); ctx.arc(hx - 16, hy + 6, 5, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(hx + 16, hy + 6, 5, 0, Math.PI*2); ctx.fill();
+  // angry yelling mouth — heart-shaped lipstick
+  ctx.fillStyle = '#9a0020';
+  heartPath(hx, hy + 13, 12); ctx.fill();
+  ctx.fillStyle = '#2a0008';
+  ctx.beginPath(); ctx.ellipse(hx, hy + 14, 6, 4, 0, 0, Math.PI*2); ctx.fill();
+  // teeth
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(hx - 4, hy + 13, 8, 2);
+
+  // ====== HAIR ======
+  // dark red coiled hair piled high
+  ctx.fillStyle = '#5a0010';
+  ctx.beginPath();
+  ctx.ellipse(hx, hy - 22, 30, 16, 0, Math.PI, 0);
+  ctx.fill();
+  // hair curls on sides
+  ctx.beginPath(); ctx.arc(hx - 24, hy - 8, 8, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(hx + 24, hy - 8, 8, 0, Math.PI*2); ctx.fill();
+  // highlights
+  ctx.fillStyle = '#8a1028';
+  ctx.beginPath(); ctx.ellipse(hx - 8, hy - 26, 8, 4, 0, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(hx + 10, hy - 24, 6, 3, 0, 0, Math.PI*2); ctx.fill();
+
+  // ====== CROWN ======
+  // gold base with red velvet
+  ctx.fillStyle = '#7a0010';
+  ctx.fillRect(hx - 22, hy - 40, 44, 12);
+  ctx.fillStyle = '#ffd84a';
+  ctx.fillRect(hx - 24, hy - 30, 48, 6);
+  // crown points
+  ctx.fillStyle = '#ffd84a';
+  ctx.beginPath();
+  ctx.moveTo(hx - 22, hy - 40);
+  ctx.lineTo(hx - 16, hy - 54);
+  ctx.lineTo(hx - 8, hy - 42);
+  ctx.lineTo(hx, hy - 58);
+  ctx.lineTo(hx + 8, hy - 42);
+  ctx.lineTo(hx + 16, hy - 54);
+  ctx.lineTo(hx + 22, hy - 40);
+  ctx.closePath(); ctx.fill();
+  // crown jewels (red hearts and gems)
+  ctx.fillStyle = '#ff2a4a';
+  heartPath(hx - 16, hy - 50, 8); ctx.fill();
+  heartPath(hx + 16, hy - 50, 8); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(hx, hy - 54, 3, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#7bf';
+  ctx.beginPath(); ctx.arc(hx, hy - 54, 2, 0, Math.PI*2); ctx.fill();
+  // crown base jewels
+  ctx.fillStyle = '#e8203a';
+  for (let i=-1;i<=1;i++){
+    ctx.beginPath(); ctx.arc(hx + i*14, hy - 34, 2.5, 0, Math.PI*2); ctx.fill();
+  }
+
+  // ====== ARMS & SCEPTER ======
+  // right arm holding scepter
+  ctx.fillStyle = '#fce0c4';
+  ctx.fillRect(bx - 50, by - 8, 8, 32);
+  // glove (black)
+  ctx.fillStyle = '#1a0008';
+  ctx.fillRect(bx - 52, by + 20, 12, 10);
+  // scepter shaft (gold)
+  ctx.fillStyle = '#b8860b';
+  ctx.fillRect(bx - 60, by - 60, 4, 90);
+  ctx.fillStyle = '#ffd84a';
+  ctx.fillRect(bx - 59, by - 60, 2, 90);
+  // scepter heart top with glow
+  const pulse = (Math.sin(tick*0.15) + 1) / 2;
+  ctx.fillStyle = `rgba(255,80,120,${0.4 + pulse*0.4})`;
+  ctx.beginPath(); ctx.arc(bx - 58, by - 64, 16, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#ff2a4a';
+  heartPath(bx - 58, by - 64, 14); ctx.fill();
+  ctx.fillStyle = '#ffd84a';
+  ctx.beginPath(); ctx.arc(bx - 58, by - 64, 4, 0, Math.PI*2); ctx.fill();
+
+  // left arm on hip
+  ctx.fillStyle = '#fce0c4';
+  ctx.fillRect(bx + 38, by - 8, 8, 24);
+  ctx.fillStyle = '#1a0008';
+  ctx.fillRect(bx + 36, by + 12, 12, 10);
+}
+
+function drawParticles(){
+  for (const p of particles){
+    ctx.globalAlpha = Math.max(0, p.life/30);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, p.y, 3, 3);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// Helper
+function roundRect(x,y,w,h,r,fill,stroke){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+  if (fill) ctx.fill();
+  if (stroke) ctx.stroke();
+}
+
+// ---------- Loop ----------
+function loop(){
+  if (state !== 'title') update();
+  draw();
+  requestAnimationFrame(loop);
+}
+initScenery();
+loop();
+})();
+</script>
+</body>
+</html>
